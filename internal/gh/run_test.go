@@ -12,11 +12,20 @@ import (
 )
 
 // fakeGitHub serves handler as the API, records requests, and gives the
-// test a token. It returns the server and the request log.
+// test a token. It returns the server and the request log. Searches get
+// no results, and aren't logged, unless the test uses fakeAPI.
 func fakeGitHub(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *[]string) {
+	return fakeServer(t, handler, false)
+}
+
+func fakeServer(t *testing.T, handler http.HandlerFunc, searches bool) (*httptest.Server, *[]string) {
 	t.Helper()
 	var log []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !searches && r.URL.Path == "/search/issues" {
+			w.Write([]byte(`{"total_count":0,"incomplete_results":false,"items":[]}`))
+			return
+		}
 		log = append(log, r.Method+" "+r.URL.RequestURI()+" auth="+r.Header.Get("Authorization")+" inm="+r.Header.Get("If-None-Match"))
 		handler(w, r)
 	}))

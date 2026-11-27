@@ -27,7 +27,8 @@ var Version = "dev"
 // Options are what Run needs from outside.
 type Options struct {
 	Stdout, Stderr io.Writer
-	API            string // GitHub API base URL, e.g. https://api.github.com
+	API            string           // GitHub API base URL, e.g. https://api.github.com
+	Now            func() time.Time // nil: time.Now
 }
 
 // Run runs one dkt-gh command and returns its exit code.
@@ -82,10 +83,11 @@ func inbox(c *client, o Options, cursor string) int {
 		Stream bool   `json:"stream"`
 	}{"hello", 1, "gh", false})
 
-	groups, err := loadGroups()
+	cfg, err := loadConfig()
 	if err != nil {
 		return failInbox(o, enc, err)
 	}
+	groups := cfg.Groups
 	if c.token == "" {
 		return failInbox(o, enc, errNotLoggedIn)
 	}
@@ -156,6 +158,17 @@ func inbox(c *client, o Options, cursor string) int {
 	for _, n := range notes {
 		enc.Encode(toItem(n, groups))
 	}
+	now := time.Now
+	if o.Now != nil {
+		now = o.Now
+	}
+	owed, err := c.owed(cfg.Owed, groups, now(), cfg.OwedPoll, o.Stderr)
+	if err != nil {
+		return failInbox(o, enc, err)
+	}
+	for _, it := range owed {
+		enc.Encode(it)
+	}
 	poll, _ := strconv.Atoi(first.Get("X-Poll-Interval"))
 	enc.Encode(struct {
 		Type      string `json:"type"`
@@ -196,23 +209,46 @@ func statusErr(resp *http.Response) error {
 
 var errNotLoggedIn = errors.New("not logged in: run `gh auth login` or set GH_TOKEN (a classic token with the notifications scope)")
 
-// loadGroups reads the groups from $DKT_CONFIG_DIR/plugins/gh/config.toml,
-// or gives the defaults if there is no such file or it lists no groups.
-func loadGroups() ([]groupConf, error) {
-	path := filepath.Join(os.Getenv("DKT_CONFIG_DIR"), "plugins", "gh", "config.toml")
-	var cfg struct {
-		Group []groupConf `toml:"group"`
+// pluginDir is where dkt-gh keeps its files: $DKT_CONFIG_DIR/plugins/gh.
+func pluginDir() string { return filepath.Join(os.Getenv("DKT_CONFIG_DIR"), "plugins", "gh") }
+
+// config is $DKT_CONFIG_DIR/plugins/gh/config.toml, with defaults for
+// anything missing.
+type config struct {
+	Groups   []groupConf
+	Owed     []string
+	OwedPoll time.Duration
+}
+
+func loadConfig() (config, error) {
+	cfg := config{Groups: defaultGroups(), Owed: owedKinds, OwedPoll: defaultOwedPoll}
+	path := filepath.Join(pluginDir(), "config.toml")
+	var file struct {
+		Group     []groupConf `toml:"group"`
+		Owed      *[]string   `toml:"owed"`
+		OwedPollS int         `toml:"owed_poll_s"`
 	}
-	if _, err := toml.DecodeFile(path, &cfg); err != nil {
+	if _, err := toml.DecodeFile(path, &file); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return defaultGroups(), nil
+			return cfg, nil
 		}
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return cfg, fmt.Errorf("%s: %w", path, err)
 	}
-	if len(cfg.Group) == 0 {
-		return defaultGroups(), nil
+	if len(file.Group) > 0 {
+		cfg.Groups = file.Group
 	}
-	return cfg.Group, nil
+	if file.Owed != nil {
+		for _, k := range *file.Owed {
+			if owedQuery[k] == "" {
+				return cfg, fmt.Errorf("%s: owed: unknown list %q (use %s)", path, k, strings.Join(owedKinds, ", "))
+			}
+		}
+		cfg.Owed = *file.Owed
+	}
+	if file.OwedPollS > 0 {
+		cfg.OwedPoll = time.Duration(file.OwedPollS) * time.Second
+	}
+	return cfg, nil
 }
 
 // token finds a GitHub token the way gh does: GH_TOKEN, GITHUB_TOKEN, then
