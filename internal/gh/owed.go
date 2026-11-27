@@ -86,19 +86,32 @@ const defaultOwedPoll = 300 * time.Second
 // searchCap is the most results GitHub search returns for one query.
 const searchCap = 1000
 
+// owedDue is true when the cached search results are missing, older than
+// poll, or for other lists: the next owed call will search.
+func owedDue(kinds []string, now time.Time, poll time.Duration) bool {
+	if len(kinds) == 0 {
+		return false
+	}
+	cache, ok := readOwedCache()
+	return !ok || now.Sub(cache.FetchedAt) >= poll || !slices.Equal(cache.Kinds, kinds)
+}
+
+func readOwedCache() (owedCache, bool) {
+	var cache owedCache
+	b, err := os.ReadFile(filepath.Join(pluginDir(), "owed.json"))
+	return cache, err == nil && json.Unmarshal(b, &cache) == nil
+}
+
 // owed returns the owed items: from the cache if it's younger than poll,
 // else from new searches, which then replace the cache. If searching
 // fails, it falls back to the cache however old, or to none, and warn
 // says why: a failed search must not fail the poll.
 func (c *client) owed(kinds []string, groups []groupConf, now time.Time, poll time.Duration, warn io.Writer) ([]item, error) {
-	path := filepath.Join(pluginDir(), "owed.json")
-	var cache owedCache
-	b, err := os.ReadFile(path)
-	cached := err == nil && json.Unmarshal(b, &cache) == nil
 	if len(kinds) == 0 {
 		return nil, nil
 	}
-	if cached && now.Sub(cache.FetchedAt) < poll && slices.Equal(cache.Kinds, kinds) {
+	cache, _ := readOwedCache()
+	if !owedDue(kinds, now, poll) {
 		return owedItems(cache.Found, groups), nil
 	}
 	fs, err := c.searchOwed(kinds, warn)
@@ -107,7 +120,7 @@ func (c *client) owed(kinds []string, groups []groupConf, now time.Time, poll ti
 		return owedItems(cache.Found, groups), nil
 	}
 	cache = owedCache{FetchedAt: now, Kinds: kinds, Found: fs}
-	if err := writeJSON(path, cache); err != nil {
+	if err := writeJSON(filepath.Join(pluginDir(), "owed.json"), cache); err != nil {
 		return nil, err
 	}
 	return owedItems(fs, groups), nil
@@ -181,4 +194,30 @@ func (c *client) searchOwed(kinds []string, warn io.Writer) ([]found, error) {
 		}
 	}
 	return out, nil
+}
+
+// merge is the inbox's items: one per key. A notification on an owed item
+// keeps the thread's id, label and time, so it can still be marked done,
+// and becomes persistent. Owed items without a notification follow, in
+// list order; the first list to find an item wins.
+func merge(notes []notification, owed []item, groups []groupConf) []item {
+	isOwed := map[string]bool{}
+	for _, it := range owed {
+		isOwed[it.Key] = true
+	}
+	seen := map[string]bool{}
+	var out []item
+	for _, n := range notes {
+		it := toItem(n, groups)
+		it.Persistent = isOwed[it.Key]
+		seen[it.Key] = true
+		out = append(out, it)
+	}
+	for _, it := range owed {
+		if !seen[it.Key] {
+			seen[it.Key] = true
+			out = append(out, it)
+		}
+	}
+	return out
 }

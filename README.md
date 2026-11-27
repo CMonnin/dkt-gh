@@ -1,6 +1,6 @@
 # dkt-gh
 
-A [dkt](https://github.com/CMonnin/dkt) inbox plugin for GitHub notifications. It lists your unread notifications in dkt's inbox, and marks them done on GitHub when you turn one into a task or dismiss it.
+A [dkt](https://github.com/CMonnin/dkt) inbox plugin for GitHub. It lists your unread notifications in dkt's inbox, and marks them done on GitHub when you turn one into a task or dismiss it. It also lists open work you owe (issues and PRs assigned to you, review requests, and your own open issues and PRs) until each is a dkt task or hidden.
 
 ## Install
 
@@ -40,6 +40,26 @@ name    = "CI"
 reasons = ["ci_activity"]
 ```
 
+## Owed work
+
+Also in `config.toml`:
+
+```toml
+owed = ["assigned", "review_requested", "authored_prs", "authored_issues"]  # the default
+owed_poll_s = 300
+```
+
+| List | Search |
+|---|---|
+| `assigned` | `is:open archived:false assignee:@me` |
+| `review_requested` | `is:open is:pr archived:false user-review-requested:@me` |
+| `authored_prs` | `is:open is:pr archived:false author:@me` |
+| `authored_issues` | `is:open is:issue archived:false author:@me` |
+
+GitHub's search API has no ETag and allows 30 requests a minute, so results are cached in `plugins/gh/owed.json` and refreshed every `owed_poll_s` seconds. If a search fails, the last results are used. `owed = []` turns owed work off.
+
+Owed items can't be dismissed: they come back while they're open. Make them a task, or hide them in dkt (`h`). An owed item with an unread notification shows once.
+
 ## Commands
 
 dkt runs these itself; they also work by hand, as `dkt gh …`.
@@ -47,9 +67,9 @@ dkt runs these itself; they also work by hand, as `dkt gh …`.
 | Command | Does |
 |---|---|
 | `inbox [--cursor C]` | Prints unread notifications in dkt's plugin protocol. |
-| `act <id> d` | Marks the notification done. |
+| `act <id> d` | Marks the notification done. Refuses owed work (`open:` IDs). |
 | `act <id> u` | Unsubscribes from the thread, then marks it done. |
-| `linked <id> <task-id>` | Marks the notification done: it's a dkt task now. |
+| `linked <id> <task-id>` | Marks the notification done: it's a dkt task now. Does nothing for owed work. |
 | `version` | Prints the version. |
 
 The protocol is described in dkt's `docs/reference/plugin-protocol.md`.

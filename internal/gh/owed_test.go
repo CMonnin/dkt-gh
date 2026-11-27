@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -280,5 +281,134 @@ func TestWarnsWhenSearchIsCutShort(t *testing.T) {
 	code, _, errs := run(t, srv, "inbox")
 	if code != 0 || !strings.Contains(errs, "authored_issues") || !strings.Contains(errs, "1500") {
 		t.Fatalf("exit %d, stderr %q; want 0 and a warning naming authored_issues and 1500", code, errs)
+	}
+}
+
+// messages decodes out's item lines.
+func itemMsgs(t *testing.T, out string) []item {
+	t.Helper()
+	var its []item
+	for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
+		var it item
+		if json.Unmarshal([]byte(l), &it) == nil && it.Type == "item" {
+			its = append(its, it)
+		}
+	}
+	return its
+}
+
+func TestInboxMergesItemsWithTheSameKey(t *testing.T) {
+	// o/r#9 has an unread notification and is assigned to you; o/a#1 is
+	// both assigned to you and yours.
+	srv, _ := fakeAPI(t, noteThread, map[string][]string{
+		qAssigned: {result(9, "o/r"), result(1, "o/a")},
+		qMyIssues: {result(1, "o/a")},
+	})
+	code, out, errs := run(t, srv, "inbox")
+	if code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errs)
+	}
+	its := itemMsgs(t, out)
+	if len(its) != 2 {
+		t.Fatalf("%d items, want 2:\n%s", len(its), out)
+	}
+	n, o := its[0], its[1]
+	if n.ID != "9" || n.Key != "o/r#9" || !n.Persistent || n.Label != "subscribed" || n.UpdatedAt != "2026-11-27T10:00:00Z" {
+		t.Errorf("notified and owed: %+v; want the thread's id, label and time, persistent", n)
+	}
+	if o.ID != "open:o/a#1" || o.Label != "assigned" || o.Group != "needs-you" {
+		t.Errorf("owed twice: %+v; want one item, from the first list (assigned)", o)
+	}
+}
+
+func TestOpenIDsForActAndLinked(t *testing.T) {
+	srv, log := fakeGitHub(t, noContent)
+	if code, _, errs := run(t, srv, "act", "open:CoBrALab/CPPQ#105", "d"); code != 1 ||
+		strings.TrimSpace(errs) != "open work can't be dismissed: make it a task or hide it" {
+		t.Errorf("act open: exit %d, stderr %q", code, errs)
+	}
+	if code, _, errs := run(t, srv, "linked", "open:CoBrALab/CPPQ#105", "01M3A3NMCV"); code != 0 {
+		t.Errorf("linked open: exit %d, stderr %q; want 0", code, errs)
+	}
+	for _, id := range []string{"open:", "open:../x", "open:o/r#1/../../user", "open:o/r#x"} {
+		if code, _, _ := run(t, srv, "linked", id, "T"); code != 2 {
+			t.Errorf("linked %q: exit %d, want 2", id, code)
+		}
+	}
+	if len(*log) != 0 {
+		t.Fatalf("requests = %q, want none", *log)
+	}
+}
+
+// etagAPI is fakeAPI whose notifications have ETag "n1" and honour
+// If-None-Match. owed points at the assigned results, so a test can change them.
+func etagAPI(t *testing.T, owed *string) (*httptest.Server, *[]string) {
+	t.Helper()
+	return fakeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/notifications" && r.Header.Get("If-None-Match") == `"n1"`:
+			w.WriteHeader(http.StatusNotModified)
+		case r.URL.Path == "/notifications":
+			w.Header().Set("ETag", `"n1"`)
+			w.Write([]byte("[" + noteThread + "]"))
+		case r.URL.Query().Get("q") == qAssigned:
+			fmt.Fprintf(w, `{"items":[%s]}`, *owed)
+		default:
+			w.Write([]byte(`{"items":[]}`))
+		}
+	}, true)
+}
+
+func cursorOf(t *testing.T, out string) string {
+	t.Helper()
+	_, last := items(out)
+	var m struct{ Type, Cursor string }
+	json.Unmarshal([]byte(last), &m)
+	if m.Type != "end" {
+		t.Fatalf("last line %s, want end", last)
+	}
+	return m.Cursor
+}
+
+func TestCursorCoversNotificationsAndOwedWork(t *testing.T) {
+	owed := result(1, "o/a")
+	srv, log := etagAPI(t, &owed)
+	t0 := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	unchanged := `{"type":"unchanged","poll_after_s":0}`
+
+	_, out, _ := runAt(t, srv, t0, "inbox")
+	c1 := cursorOf(t, out)
+	if !regexp.MustCompile(`^"n1" [0-9a-f]{16}$`).MatchString(c1) {
+		t.Fatalf("cursor %q, want the ETag, a space, and a 16-hex hash", c1)
+	}
+
+	// Nothing new, searches not due: unchanged, without searching.
+	before := searchCount(*log)
+	_, out, _ = runAt(t, srv, t0.Add(time.Minute), "inbox", "--cursor", c1)
+	if _, last := items(out); last != unchanged || searchCount(*log) != before {
+		t.Fatalf("not due: last %s, %d new searches; want unchanged, none", last, searchCount(*log)-before)
+	}
+
+	// Searches due, same results: still unchanged.
+	_, out, _ = runAt(t, srv, t0.Add(10*time.Minute), "inbox", "--cursor", c1)
+	if _, last := items(out); last != unchanged || searchCount(*log) == before {
+		t.Fatalf("due, same results: last %s after %d new searches; want unchanged after searching", last, searchCount(*log)-before)
+	}
+
+	// Searches due, new owed item, notifications unchanged: the full list.
+	owed = result(1, "o/a") + "," + result(2, "o/a")
+	_, out, _ = runAt(t, srv, t0.Add(20*time.Minute), "inbox", "--cursor", c1)
+	if ids, _ := items(out); strings.Join(ids, " ") != "9 open:o/a#1 open:o/a#2" || cursorOf(t, out) == c1 {
+		t.Fatalf("due, new results: items %v, cursor %q; want all three and a new cursor", ids, cursorOf(t, out))
+	}
+}
+
+func TestOldStyleCursorStillWorks(t *testing.T) {
+	owed := result(1, "o/a")
+	srv, _ := etagAPI(t, &owed)
+	t0 := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	runAt(t, srv, t0, "inbox") // fills the search cache
+	if _, out, _ := runAt(t, srv, t0.Add(time.Minute), "inbox", "--cursor", `"n1"`); !strings.Contains(out, `"type":"end"`) && !strings.Contains(out, `"type":"unchanged"`) {
+		t.Fatalf("a cursor from the previous dkt-gh gave:\n%s", out)
 	}
 }
