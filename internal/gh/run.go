@@ -21,6 +21,9 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
+// Version is set at build time with -ldflags "-X ...gh.Version=v1.2.3".
+var Version = "dev"
+
 // Options are what Run needs from outside.
 type Options struct {
 	Stdout, Stderr io.Writer
@@ -33,6 +36,10 @@ func Run(args []string, o Options) int {
 		fmt.Fprintln(o.Stderr, usage)
 		return 2
 	}
+	if args[0] == "version" {
+		fmt.Fprintln(o.Stdout, "dkt-gh", Version)
+		return 0
+	}
 	c := &client{api: o.API, token: token(), http: &http.Client{Timeout: 10 * time.Second}}
 	switch args[0] {
 	case "inbox":
@@ -43,6 +50,21 @@ func Run(args []string, o Options) int {
 			return 2
 		}
 		return inbox(c, o, *cursor)
+	case "act":
+		if len(args) != 3 || !threadID.MatchString(args[1]) || (args[2] != "d" && args[2] != "u") {
+			break
+		}
+		if args[2] == "u" {
+			if err := c.call("DELETE", "/notifications/threads/"+args[1]+"/subscription"); err != nil {
+				return fail(o, err)
+			}
+		}
+		return markDone(c, o, args[1])
+	case "linked":
+		if len(args) != 3 || !threadID.MatchString(args[1]) {
+			break
+		}
+		return markDone(c, o, args[1]) // handled in dkt: done on GitHub
 	}
 	fmt.Fprintln(o.Stderr, usage)
 	return 2
@@ -143,6 +165,15 @@ func inbox(c *client, o Options, cursor string) int {
 	return 0
 }
 
+// markDone marks a notification thread done, which takes it out of the
+// unread list for good.
+func markDone(c *client, o Options, id string) int {
+	if err := c.call("DELETE", "/notifications/threads/"+id); err != nil {
+		return fail(o, err)
+	}
+	return 0
+}
+
 // failInbox reports err as the protocol's error message, and on stderr.
 func failInbox(o Options, enc *json.Encoder, err error) int {
 	enc.Encode(struct {
@@ -210,6 +241,20 @@ type client struct {
 	http       *http.Client
 }
 
+// call sends a request with no body to path on the API, and checks it
+// worked.
+func (c *client) call(method, path string) error {
+	if c.token == "" {
+		return errNotLoggedIn
+	}
+	resp, err := c.do(method, c.api+path, "")
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return statusErr(resp)
+}
+
 // do sends a request to url, which must be on the API, with the token.
 func (c *client) do(method, url, etag string) (*http.Response, error) {
 	req, err := http.NewRequest(method, url, nil)
@@ -223,6 +268,10 @@ func (c *client) do(method, url, etag string) (*http.Response, error) {
 	}
 	return c.http.Do(req)
 }
+
+// threadID is a notification thread ID. It goes into a URL path, so
+// nothing else is accepted.
+var threadID = regexp.MustCompile(`^[0-9]+$`)
 
 var linkNext = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 

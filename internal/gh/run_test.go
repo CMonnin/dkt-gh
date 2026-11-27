@@ -225,3 +225,85 @@ func TestInboxRejectsBadConfig(t *testing.T) {
 		t.Fatalf("exit %d, last %s, requests %d; want an error naming config.toml, before any request", code, last, len(*log))
 	}
 }
+
+func noContent(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }
+
+func TestActDismissMarksDone(t *testing.T) {
+	srv, log := fakeGitHub(t, noContent)
+	if code, _, errs := run(t, srv, "act", "27411703286", "d"); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errs)
+	}
+	if got := strings.Join(*log, "\n"); got != "DELETE /notifications/threads/27411703286 auth=Bearer tok inm=" {
+		t.Fatalf("requests = %q", got)
+	}
+}
+
+func TestActUnsubscribeThenMarksDone(t *testing.T) {
+	srv, log := fakeGitHub(t, noContent)
+	if code, _, errs := run(t, srv, "act", "42", "u"); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errs)
+	}
+	want := "DELETE /notifications/threads/42/subscription auth=Bearer tok inm=\nDELETE /notifications/threads/42 auth=Bearer tok inm="
+	if got := strings.Join(*log, "\n"); got != want {
+		t.Fatalf("requests =\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestActReportsFailure(t *testing.T) {
+	srv, log := fakeGitHub(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) })
+	code, _, errs := run(t, srv, "act", "42", "u")
+	if code != 1 || strings.TrimSpace(errs) != "GitHub API: 404 Not Found" {
+		t.Fatalf("exit %d, stderr %q; want 1, GitHub API: 404 Not Found", code, errs)
+	}
+	if len(*log) != 1 {
+		t.Fatalf("requests = %q; want only the failed unsubscribe, not mark done", *log)
+	}
+}
+
+func TestActWithoutTokenSaysHowToLogIn(t *testing.T) {
+	srv, log := fakeGitHub(t, noContent)
+	t.Setenv("GH_TOKEN", "")
+	fakeGH(t, "")
+	code, _, errs := run(t, srv, "act", "42", "d")
+	if code != 1 || !strings.HasPrefix(errs, "not logged in") || len(*log) != 0 {
+		t.Fatalf("exit %d, stderr %q, requests %d; want 1, not logged in, none", code, errs, len(*log))
+	}
+}
+
+func TestActRejectsBadIDOrVerb(t *testing.T) {
+	srv, log := fakeGitHub(t, noContent)
+	for _, args := range [][]string{
+		{"act", "../../user", "d"}, {"act", "42/subscription", "d"}, {"act", "", "d"}, {"act", "42", "x"}, {"act", "42"},
+	} {
+		if code, _, _ := run(t, srv, args...); code != 2 {
+			t.Errorf("%q: exit %d, want 2", args, code)
+		}
+	}
+	if len(*log) != 0 {
+		t.Fatalf("requests = %q, want none", *log)
+	}
+}
+
+func TestLinkedMarksDone(t *testing.T) {
+	srv, log := fakeGitHub(t, noContent)
+	if code, _, errs := run(t, srv, "linked", "42", "01M3A3NMCV"); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errs)
+	}
+	if code, _, _ := run(t, srv, "linked", "../x", "01M3A3NMCV"); code != 2 {
+		t.Fatalf("linked with a bad id: exit %d, want 2", code)
+	}
+	if got := strings.Join(*log, "\n"); got != "DELETE /notifications/threads/42 auth=Bearer tok inm=" {
+		t.Fatalf("requests = %q", got)
+	}
+}
+
+func TestVersion(t *testing.T) {
+	srv, log := fakeGitHub(t, noContent)
+	fakeGH(t, "") // version must not need gh or a token
+	if code, out, _ := run(t, srv, "version"); code != 0 || out != "dkt-gh dev\n" {
+		t.Fatalf("exit %d, stdout %q; want 0, dkt-gh dev", code, out)
+	}
+	if len(*log) != 0 {
+		t.Fatalf("requests = %q", *log)
+	}
+}
