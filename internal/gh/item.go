@@ -58,8 +58,9 @@ type groupConf struct {
 func defaultGroups() []groupConf {
 	return []groupConf{
 		{Name: "Needs you", Reasons: []string{"review_requested", "assign", "mention", "team_mention"}},
-		{Name: "Your stuff", Reasons: []string{"author", "comment", "ci_activity"}},
+		{Name: "Your stuff", Reasons: []string{"author", "comment"}},
 		{Name: "FYI"},
+		{Name: "CI", Reasons: []string{"ci_activity"}},
 	}
 }
 
@@ -103,17 +104,22 @@ func toItem(n notification, groups []groupConf) item {
 	return it
 }
 
-// groupFor is the group a reason belongs in; reasons no group lists go in
-// the last group.
+// groupFor is the group a reason belongs in. Reasons no group lists go in
+// the first group that lists no reasons, or else in the last group.
 func groupFor(reason string, groups []groupConf) string {
+	catchAll := groups[len(groups)-1]
+	found := false
 	for _, g := range groups {
+		if len(g.Reasons) == 0 && !found {
+			catchAll, found = g, true
+		}
 		for _, r := range g.Reasons {
 			if r == reason {
 				return groupID(g.Name)
 			}
 		}
 	}
-	return groupID(groups[len(groups)-1].Name)
+	return groupID(catchAll.Name)
 }
 
 var labels = map[string]string{

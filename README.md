@@ -20,7 +20,7 @@ dkt-gh uses the first of `GH_TOKEN`, `GITHUB_TOKEN` and `gh auth token`. Fine-gr
 
 ## Groups
 
-Optional: `$DKT_CONFIG_DIR/plugins/gh/config.toml`. Groups are shown top to bottom. A notification goes in the first group that lists its reason, or else in the last group. Without the file:
+Optional: `$DKT_CONFIG_DIR/plugins/gh/config.toml`. Groups are shown top to bottom. A notification goes in the first group that lists its reason. Reasons no group lists go in the first group with `reasons = []`, or in the last group if there's none. Without the file:
 
 ```toml
 [[group]]
@@ -29,11 +29,15 @@ reasons = ["review_requested", "assign", "mention", "team_mention"]
 
 [[group]]
 name    = "Your stuff"
-reasons = ["author", "comment", "ci_activity"]
+reasons = ["author", "comment"]
 
 [[group]]
 name    = "FYI"
 reasons = []
+
+[[group]]
+name    = "CI"
+reasons = ["ci_activity"]
 ```
 
 ## Commands

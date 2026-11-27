@@ -75,6 +75,7 @@ func TestItemWithoutSubjectURL(t *testing.T) {
 
 func TestItemGroupLabelAndTitleByReason(t *testing.T) {
 	custom := []groupConf{{Name: "Do now!", Reasons: []string{"review_requested"}}, {Name: "Rest"}}
+	catchAllInMiddle := []groupConf{{Name: "Everything"}, {Name: "Builds", Reasons: []string{"ci_activity"}}}
 	for _, c := range []struct {
 		reason              string
 		groups              []groupConf
@@ -85,11 +86,13 @@ func TestItemGroupLabelAndTitleByReason(t *testing.T) {
 		{"mention", defaultGroups(), "needs-you", "mention", "Reply: x (r#1)"},
 		{"team_mention", defaultGroups(), "needs-you", "mention", "Reply: x (r#1)"},
 		{"author", defaultGroups(), "your-stuff", "author", "x (r#1)"},
-		{"ci_activity", defaultGroups(), "your-stuff", "ci", "x (r#1)"},
+		{"ci_activity", defaultGroups(), "ci", "ci", "x (r#1)"},
 		{"subscribed", defaultGroups(), "fyi", "subscribed", "x (r#1)"},
 		{"something_new", defaultGroups(), "fyi", "something_new", "x (r#1)"},
 		{"review_requested", custom, "do-now", "review", "Review: x (r#1)"},
 		{"mention", custom, "rest", "mention", "Reply: x (r#1)"},
+		{"mention", catchAllInMiddle, "everything", "mention", "Reply: x (r#1)"},
+		{"ci_activity", catchAllInMiddle, "builds", "ci", "x (r#1)"},
 	} {
 		n := note(t, `{"id":"1","reason":"`+c.reason+`","subject":{"title":"x","url":"https://api.github.com/repos/o/r/issues/1"},"repository":{"name":"r","full_name":"o/r"}}`)
 		got := toItem(n, c.groups)
