@@ -24,16 +24,17 @@ type notification struct {
 
 // item is an `item` message of dkt's plugin protocol.
 type item struct {
-	Type      string `json:"type"`
-	ID        string `json:"id"`
-	Key       string `json:"key"`
-	Group     string `json:"group"`
-	Label     string `json:"label"`
-	Ref       string `json:"ref"`
-	Title     string `json:"title"`
-	URL       string `json:"url"`
-	UpdatedAt string `json:"updated_at"`
-	Task      task   `json:"task"`
+	Type       string `json:"type"`
+	ID         string `json:"id"`
+	Key        string `json:"key"`
+	Group      string `json:"group"`
+	Label      string `json:"label"`
+	Ref        string `json:"ref"`
+	Title      string `json:"title"`
+	URL        string `json:"url"`
+	UpdatedAt  string `json:"updated_at"`
+	Persistent bool   `json:"persistent,omitempty"` // owed: listed while it's open
+	Task       task   `json:"task"`
 }
 
 type task struct {

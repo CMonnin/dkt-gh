@@ -7,16 +7,26 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
 
 // fakeGitHub serves handler as the API, records requests, and gives the
-// test a token. It returns the server and the request log.
+// test a token. It returns the server and the request log. Searches get
+// no results, and aren't logged, unless the test uses fakeAPI.
 func fakeGitHub(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *[]string) {
+	return fakeServer(t, handler, false)
+}
+
+func fakeServer(t *testing.T, handler http.HandlerFunc, searches bool) (*httptest.Server, *[]string) {
 	t.Helper()
 	var log []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !searches && r.URL.Path == "/search/issues" {
+			w.Write([]byte(`{"total_count":0,"incomplete_results":false,"items":[]}`))
+			return
+		}
 		log = append(log, r.Method+" "+r.URL.RequestURI()+" auth="+r.Header.Get("Authorization")+" inm="+r.Header.Get("If-None-Match"))
 		handler(w, r)
 	}))
@@ -48,9 +58,9 @@ func TestInboxOnePage(t *testing.T) {
 {"type":"groups","groups":[{"id":"needs-you","name":"Needs you"},{"id":"your-stuff","name":"Your stuff"},{"id":"fyi","name":"FYI"},{"id":"ci","name":"CI"}]}
 {"type":"verbs","verbs":[{"key":"d","label":"dismiss"},{"key":"u","label":"unsubscribe"}],"group_verbs":[{"key":"D","verb":"d","label":"dismiss group","confirm":true}]}
 {"type":"item","id":"27411703286","key":"CoBrALab/RABIES#533","group":"needs-you","label":"review","ref":"RABIES#533","title":"fix motion correction","url":"https://github.com/CoBrALab/RABIES/pull/533","updated_at":"2026-11-27T11:02:00Z","task":{"title":"Review: fix motion correction (RABIES#533)","category":"work","tags":["gh"],"note":"https://github.com/CoBrALab/RABIES/pull/533","project":{"key":"CoBrALab/RABIES","name":"RABIES"}}}
-{"type":"end","cursor":"\"50a7\"","poll_after_s":60}
 `
-	if out != want {
+	end := regexp.MustCompile(`\{"type":"end","cursor":"\\"50a7\\" [0-9a-f]{16}","poll_after_s":60\}\n$`)
+	if !strings.HasPrefix(out, want) || !end.MatchString(out[len(want):]) {
 		t.Fatalf("stdout =\n%s\nwant\n%s", out, want)
 	}
 	if got := strings.Join(*log, "\n"); got != "GET /notifications?per_page=50 auth=Bearer tok inm=" {
@@ -89,7 +99,7 @@ func TestInboxFollowsPages(t *testing.T) {
 		t.Fatalf("exit %d, stderr %q", code, errs)
 	}
 	ids, last := items(out)
-	if strings.Join(ids, ",") != "1,2" || last != `{"type":"end","cursor":"\"first\"","poll_after_s":0}` {
+	if strings.Join(ids, ",") != "1,2" || !strings.HasPrefix(last, `{"type":"end","cursor":"\"first\" `) {
 		t.Fatalf("items %v, last line %s; want 1,2 and the first page's ETag", ids, last)
 	}
 	if len(*log) != 2 {
@@ -123,6 +133,7 @@ func TestInboxUnchangedSinceCursor(t *testing.T) {
 		}
 		w.Write([]byte("[]"))
 	})
+	writeConfig(t, "owed = []\n") // only notifications, so a 304 is the whole answer
 	code, out, errs := run(t, srv, "inbox", "--cursor", `"50a7"`)
 	if code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, errs)

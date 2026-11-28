@@ -3,6 +3,9 @@
 package gh
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -27,7 +30,8 @@ var Version = "dev"
 // Options are what Run needs from outside.
 type Options struct {
 	Stdout, Stderr io.Writer
-	API            string // GitHub API base URL, e.g. https://api.github.com
+	API            string           // GitHub API base URL, e.g. https://api.github.com
+	Now            func() time.Time // nil: time.Now
 }
 
 // Run runs one dkt-gh command and returns its exit code.
@@ -51,6 +55,10 @@ func Run(args []string, o Options) int {
 		}
 		return inbox(c, o, *cursor)
 	case "act":
+		if len(args) == 3 && openID.MatchString(args[1]) && (args[2] == "d" || args[2] == "u") {
+			fmt.Fprintln(o.Stderr, "open work can't be dismissed: make it a task or hide it")
+			return 1
+		}
 		if len(args) != 3 || !threadID.MatchString(args[1]) || (args[2] != "d" && args[2] != "u") {
 			break
 		}
@@ -61,6 +69,9 @@ func Run(args []string, o Options) int {
 		}
 		return markDone(c, o, args[1])
 	case "linked":
+		if len(args) == 3 && openID.MatchString(args[1]) {
+			return 0 // nothing to mark done: it's open work, not a notification
+		}
 		if len(args) != 3 || !threadID.MatchString(args[1]) {
 			break
 		}
@@ -82,50 +93,107 @@ func inbox(c *client, o Options, cursor string) int {
 		Stream bool   `json:"stream"`
 	}{"hello", 1, "gh", false})
 
-	groups, err := loadGroups()
+	cfg, err := loadConfig()
 	if err != nil {
 		return failInbox(o, enc, err)
 	}
 	if c.token == "" {
 		return failInbox(o, enc, errNotLoggedIn)
 	}
-	var notes []notification
-	var first http.Header
-	for next := c.api + "/notifications?per_page=50"; next != ""; {
-		etag := ""
-		if first == nil {
-			etag = cursor
-		}
-		resp, err := c.do("GET", next, etag)
-		if err != nil {
+	now := time.Now
+	if o.Now != nil {
+		now = o.Now
+	}
+
+	// The cursor is "<notifications ETag> <hash of the list>".
+	etag, hash := cursor, ""
+	if i := strings.LastIndexByte(cursor, ' '); i >= 0 {
+		etag, hash = cursor[:i], cursor[i+1:]
+	}
+	notes, hdr, notModified, err := c.notifications(etag)
+	if err != nil {
+		return failInbox(o, enc, err)
+	}
+	due := owedDue(cfg.Owed, now(), cfg.OwedPoll)
+	if notModified && !due {
+		return unchanged(enc, hdr)
+	}
+	if notModified { // the searches are due, so the whole list is needed
+		if notes, hdr, _, err = c.notifications(""); err != nil {
 			return failInbox(o, enc, err)
+		}
+	}
+	owed, err := c.owed(cfg.Owed, cfg.Groups, now(), cfg.OwedPoll, o.Stderr)
+	if err != nil {
+		return failInbox(o, enc, err)
+	}
+
+	var list bytes.Buffer
+	lenc := json.NewEncoder(&list)
+	lenc.SetEscapeHTML(false)
+	writeList(lenc, cfg.Groups, merge(notes, owed, cfg.Groups))
+	sum := sha256.Sum256(list.Bytes())
+	h := hex.EncodeToString(sum[:8])
+	if h == hash {
+		return unchanged(enc, hdr)
+	}
+	o.Stdout.Write(list.Bytes())
+	poll, _ := strconv.Atoi(hdr.Get("X-Poll-Interval"))
+	enc.Encode(struct {
+		Type      string `json:"type"`
+		Cursor    string `json:"cursor"`
+		PollAfter int    `json:"poll_after_s"`
+	}{"end", hdr.Get("ETag") + " " + h, poll})
+	return 0
+}
+
+func unchanged(enc *json.Encoder, hdr http.Header) int {
+	poll, _ := strconv.Atoi(hdr.Get("X-Poll-Interval"))
+	enc.Encode(struct {
+		Type      string `json:"type"`
+		PollAfter int    `json:"poll_after_s"`
+	}{"unchanged", poll})
+	return 0
+}
+
+// notifications fetches all pages of unread notifications. With an etag,
+// it may find they haven't changed: notModified, and no notes. hdr is the
+// first page's headers.
+func (c *client) notifications(etag string) (notes []notification, hdr http.Header, notModified bool, err error) {
+	for next := c.api + "/notifications?per_page=50"; next != ""; {
+		inm := ""
+		if hdr == nil {
+			inm = etag
+		}
+		resp, err := c.do("GET", next, inm)
+		if err != nil {
+			return nil, nil, false, err
 		}
 		if resp.StatusCode == http.StatusNotModified {
 			resp.Body.Close()
-			poll, _ := strconv.Atoi(resp.Header.Get("X-Poll-Interval"))
-			enc.Encode(struct {
-				Type      string `json:"type"`
-				PollAfter int    `json:"poll_after_s"`
-			}{"unchanged", poll})
-			return 0
+			return nil, resp.Header, true, nil
 		}
 		if err := statusErr(resp); err != nil {
 			resp.Body.Close()
-			return failInbox(o, enc, err)
+			return nil, nil, false, err
 		}
 		var page []notification
 		err = json.NewDecoder(resp.Body).Decode(&page)
 		resp.Body.Close()
 		if err != nil {
-			return failInbox(o, enc, err)
+			return nil, nil, false, err
 		}
 		notes = append(notes, page...)
-		if first == nil {
-			first = resp.Header
+		if hdr == nil {
+			hdr = resp.Header
 		}
 		next = c.nextPage(resp.Header)
 	}
+	return notes, hdr, false, nil
+}
 
+// writeList writes the groups, verbs and items messages.
+func writeList(enc *json.Encoder, groups []groupConf, items []item) {
 	type group struct {
 		ID   string `json:"id"`
 		Name string `json:"name"`
@@ -153,16 +221,9 @@ func inbox(c *client, o Options, cursor string) int {
 		Verbs      []verb      `json:"verbs"`
 		GroupVerbs []groupVerb `json:"group_verbs"`
 	}{"verbs", []verb{{"d", "dismiss"}, {"u", "unsubscribe"}}, []groupVerb{{"D", "d", "dismiss group", true}}})
-	for _, n := range notes {
-		enc.Encode(toItem(n, groups))
+	for _, it := range items {
+		enc.Encode(it)
 	}
-	poll, _ := strconv.Atoi(first.Get("X-Poll-Interval"))
-	enc.Encode(struct {
-		Type      string `json:"type"`
-		Cursor    string `json:"cursor"`
-		PollAfter int    `json:"poll_after_s"`
-	}{"end", first.Get("ETag"), poll})
-	return 0
 }
 
 // markDone marks a notification thread done, which takes it out of the
@@ -196,23 +257,46 @@ func statusErr(resp *http.Response) error {
 
 var errNotLoggedIn = errors.New("not logged in: run `gh auth login` or set GH_TOKEN (a classic token with the notifications scope)")
 
-// loadGroups reads the groups from $DKT_CONFIG_DIR/plugins/gh/config.toml,
-// or gives the defaults if there is no such file or it lists no groups.
-func loadGroups() ([]groupConf, error) {
-	path := filepath.Join(os.Getenv("DKT_CONFIG_DIR"), "plugins", "gh", "config.toml")
-	var cfg struct {
-		Group []groupConf `toml:"group"`
+// pluginDir is where dkt-gh keeps its files: $DKT_CONFIG_DIR/plugins/gh.
+func pluginDir() string { return filepath.Join(os.Getenv("DKT_CONFIG_DIR"), "plugins", "gh") }
+
+// config is $DKT_CONFIG_DIR/plugins/gh/config.toml, with defaults for
+// anything missing.
+type config struct {
+	Groups   []groupConf
+	Owed     []string
+	OwedPoll time.Duration
+}
+
+func loadConfig() (config, error) {
+	cfg := config{Groups: defaultGroups(), Owed: owedKinds, OwedPoll: defaultOwedPoll}
+	path := filepath.Join(pluginDir(), "config.toml")
+	var file struct {
+		Group     []groupConf `toml:"group"`
+		Owed      *[]string   `toml:"owed"`
+		OwedPollS int         `toml:"owed_poll_s"`
 	}
-	if _, err := toml.DecodeFile(path, &cfg); err != nil {
+	if _, err := toml.DecodeFile(path, &file); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return defaultGroups(), nil
+			return cfg, nil
 		}
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return cfg, fmt.Errorf("%s: %w", path, err)
 	}
-	if len(cfg.Group) == 0 {
-		return defaultGroups(), nil
+	if len(file.Group) > 0 {
+		cfg.Groups = file.Group
 	}
-	return cfg.Group, nil
+	if file.Owed != nil {
+		for _, k := range *file.Owed {
+			if owedQuery[k] == "" {
+				return cfg, fmt.Errorf("%s: owed: unknown list %q (use %s)", path, k, strings.Join(owedKinds, ", "))
+			}
+		}
+		cfg.Owed = *file.Owed
+	}
+	if file.OwedPollS > 0 {
+		cfg.OwedPoll = time.Duration(file.OwedPollS) * time.Second
+	}
+	return cfg, nil
 }
 
 // token finds a GitHub token the way gh does: GH_TOKEN, GITHUB_TOKEN, then
@@ -272,6 +356,9 @@ func (c *client) do(method, url, etag string) (*http.Response, error) {
 // threadID is a notification thread ID. It goes into a URL path, so
 // nothing else is accepted.
 var threadID = regexp.MustCompile(`^[0-9]+$`)
+
+// openID is the id of owed work with no notification: open:owner/repo#n.
+var openID = regexp.MustCompile(`^open:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+$`)
 
 var linkNext = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 
